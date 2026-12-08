@@ -1,5 +1,8 @@
 // Reads a message's content the same way in every translation: as parts, as plain text, a `data:`
-// URL as its media type and base64 data, and an attached text file as its text.
+// URL as its media type and base64 data, and an attached text file as its text. Text files are read as UTF-8,
+// the encoding the providers read them in, so a media type's parameters are dropped when they declare UTF-8 or
+// no charset. A type that declares another charset keeps its parameters, and no text type matches it: such a
+// file is refused, where decoding its bytes as UTF-8 would garble its accents.
 
 import type { ContentPart, FilePart } from './types.ts';
 
@@ -8,7 +11,8 @@ export interface InlineData {
   data: string;
 }
 
-const DATA_URL = /^data:([^;,]+);base64,(.*)$/s;
+// The media type and its parameters, then the base64 data.
+const DATA_URL = /^data:([^;,][^,]*);base64,(.*)$/is;
 
 // The files a model reads as text. A PDF is the one other file type the chat format carries.
 const TEXT_FILE_TYPES = new Set(['text/plain', 'text/markdown', 'text/csv', 'application/json']);
@@ -29,10 +33,26 @@ export function textOf(content: string | ContentPart[]): string {
     .join('');
 }
 
+// Whether a charset label names UTF-8, among the labels TextDecoder knows, such as `utf8`.
+function isUtf8(label: string): boolean {
+  try {
+    return new TextDecoder(label).encoding === 'utf-8';
+  } catch {
+    return false;
+  }
+}
+
+// A media type in lower case, without its parameters when its charset, if any, is UTF-8.
+function readableType(mediaType: string): string {
+  const [type, ...parameters] = mediaType.toLowerCase().split(';').map((part) => part.trim());
+  const charset = parameters.find((parameter) => parameter.startsWith('charset='))?.slice('charset='.length);
+  return charset === undefined || isUtf8(charset.replaceAll('"', '')) ? type : mediaType.toLowerCase();
+}
+
 // The media type and data of a base64 `data:` URL, or null for any other URL.
 export function inlineData(url: string): InlineData | null {
   const match = DATA_URL.exec(url);
-  return match ? { mediaType: match[1], data: match[2] } : null;
+  return match ? { mediaType: readableType(match[1]), data: match[2] } : null;
 }
 
 export function dataUrl({ mediaType, data }: InlineData): string {
@@ -40,7 +60,7 @@ export function dataUrl({ mediaType, data }: InlineData): string {
 }
 
 export function isTextFile(mediaType: string): boolean {
-  return TEXT_FILE_TYPES.has(mediaType);
+  return TEXT_FILE_TYPES.has(readableType(mediaType));
 }
 
 export function decodeBase64Text(data: string): string {

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { attachedText, decodeBase64Text, encodeBase64Text, fileText, isTextFile, textOf } from './chatContent.ts';
+import {
+  attachedText, decodeBase64Text, encodeBase64Text, fileText, inlineData, isTextFile, PDF_TYPE, textOf,
+} from './chatContent.ts';
 
 test('encodes and decodes text in every script', () => {
   for (const text of ['Bonjour é', 'שלום עולם', 'مرحبا بالعالم', '你好']) {
@@ -19,6 +21,32 @@ test('reads the text of a text file and none of a PDF', () => {
 
 test('knows the text file types', () => {
   assert.equal(isTextFile('text/markdown'), true);
+  assert.equal(isTextFile('text/plain; charset=utf-8'), true);
   assert.equal(isTextFile('application/json'), true);
   assert.equal(isTextFile('application/pdf'), false);
+});
+
+test('reads base64 data URLs with MIME parameters', () => {
+  const encoded = encodeBase64Text('hello');
+  assert.deepEqual(inlineData(`data:text/plain;charset=utf-8;base64,${encoded}`), {
+    mediaType: 'text/plain', data: encoded,
+  });
+  assert.deepEqual(inlineData(`data:Text/Plain; charset="UTF8";base64,${encoded}`), {
+    mediaType: 'text/plain', data: encoded,
+  });
+  assert.deepEqual(inlineData('data:application/pdf;name=book.pdf;base64,JVBE'), {
+    mediaType: PDF_TYPE, data: 'JVBE',
+  });
+  assert.equal(fileText({ type: 'file', name: 'note.txt', url: `data:text/plain;charset=utf-8;base64,${encoded}` }),
+    'hello');
+});
+
+test('a text file in a charset other than UTF-8 is no text file, where decoding it as UTF-8 garbles it', () => {
+  // "Café" in ISO-8859-1: its é is one byte, which UTF-8 reads as a replacement character.
+  const latin1 = btoa('Caf\xe9');
+  const url = `data:text/plain;charset=iso-8859-1;base64,${latin1}`;
+  assert.deepEqual(inlineData(url), { mediaType: 'text/plain;charset=iso-8859-1', data: latin1 });
+  assert.equal(fileText({ type: 'file', name: 'menu.txt', url }), null);
+  assert.equal(isTextFile('text/plain; charset=iso-8859-1'), false);
+  assert.equal(isTextFile('text/csv; charset=windows-1252'), false);
 });
