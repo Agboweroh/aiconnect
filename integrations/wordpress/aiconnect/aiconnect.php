@@ -11,6 +11,7 @@
  * License:           Apache-2.0
  * License URI:       https://www.apache.org/licenses/LICENSE-2.0
  * Text Domain:       aiconnect
+ * Domain Path:       /languages
  *
  * @package AIConnect
  */
@@ -25,6 +26,12 @@ require_once __DIR__ . '/includes/class-aiconnect-chat.php';
 require_once __DIR__ . '/includes/class-aiconnect-mcp.php';
 require_once __DIR__ . '/includes/class-aiconnect-settings.php';
 
+add_action(
+	'init',
+	static function (): void {
+		load_plugin_textdomain( 'aiconnect', false, dirname( plugin_basename( AICONNECT_FILE ) ) . '/languages' );
+	}
+);
 add_action( 'init', array( 'AIConnect_Script', 'register' ) );
 add_action( 'init', array( 'AIConnect_Chat', 'register' ) );
 add_action( 'rest_api_init', array( 'AIConnect_Mcp', 'register_routes' ) );

@@ -18,6 +18,11 @@ final class AIConnect_Mcp {
 	const PROTOCOL_VERSIONS = array( '2025-11-25', '2025-06-18', '2025-03-26' );
 
 	const MAX_RESULTS = 10;
+
+	// How many requests one address may send in a window, and the window's length in seconds. A site changes
+	// the limit with the aiconnect_mcp_rate_limit filter; 0 turns it off.
+	const RATE_LIMIT  = 60;
+	const RATE_WINDOW = 60;
 	// The longest text a post gives the model, in characters.
 	const MAX_CONTENT   = 8000;
 	const EXCERPT_WORDS = 40;
@@ -46,6 +51,12 @@ final class AIConnect_Mcp {
 	}
 
 	public static function handle( WP_REST_Request $request ): WP_REST_Response {
+		$retry_after = self::retry_after();
+		if ( $retry_after > 0 ) {
+			$response = self::error( null, -32000, 'Too many requests', 429 );
+			$response->header( 'Retry-After', (string) $retry_after );
+			return $response;
+		}
 		$message = $request->get_json_params();
 		if ( ! is_array( $message ) || '2.0' !== ( $message['jsonrpc'] ?? null ) || ! is_string( $message['method'] ?? null ) ) {
 			return self::error( null, -32600, 'Invalid request', 400 );
@@ -138,15 +149,24 @@ final class AIConnect_Mcp {
 			return self::tool_error( 'Give the words to search for in query.' );
 		}
 		$limit = max( 1, min( self::MAX_RESULTS, (int) ( $arguments['limit'] ?? 5 ) ) );
-		$posts = get_posts(
-			array(
-				's'                => $query,
-				'post_type'        => self::public_types(),
-				'post_status'      => 'publish',
-				'has_password'     => false,
-				'posts_per_page'   => $limit,
-				'suppress_filters' => false,
-			)
+		// The search takes the most a call may ask for, so that posts a site excludes do not leave the
+		// visitor's model with fewer matches than the posts the site serves.
+		$posts = array_slice(
+			array_filter(
+				get_posts(
+					array(
+						's'                => $query,
+						'post_type'        => self::public_types(),
+						'post_status'      => 'publish',
+						'has_password'     => false,
+						'posts_per_page'   => self::MAX_RESULTS,
+						'suppress_filters' => false,
+					)
+				),
+				array( self::class, 'is_public' )
+			),
+			0,
+			$limit
 		);
 		if ( ! $posts ) {
 			return self::text( sprintf( 'No post or page matches "%s". Try other words.', $query ) );
@@ -165,19 +185,78 @@ final class AIConnect_Mcp {
 	}
 
 	/**
-	 * Only what any visitor can already read: published, without a password, of a public post type.
+	 * Only what any visitor can already read: published, without a password, of a public post type, and not
+	 * excluded by the site. The tools read the post's stored content, which a plugin that restricts a post
+	 * with the_content or its own shortcodes does not filter, so a site with restricted posts excludes them
+	 * with the aiconnect_mcp_post_is_public filter.
 	 *
 	 * @param mixed $post What get_post returned.
 	 */
-	private static function is_public( $post ): bool {
-		return $post instanceof WP_Post
-			&& 'publish' === $post->post_status
-			&& '' === $post->post_password
-			&& in_array( $post->post_type, self::public_types(), true );
+	public static function is_public( $post ): bool {
+		if ( ! $post instanceof WP_Post
+			|| 'publish' !== $post->post_status
+			|| '' !== $post->post_password
+			|| ! in_array( $post->post_type, self::public_types(), true ) ) {
+			return false;
+		}
+		/**
+		 * Filters whether the MCP server may serve a post.
+		 *
+		 * @param bool    $public Whether the post may be served. True for a published post without a password.
+		 * @param WP_Post $post   The post.
+		 */
+		return (bool) apply_filters( 'aiconnect_mcp_post_is_public', true, $post );
 	}
 
 	private static function public_types(): array {
-		return array_values( array_diff( get_post_types( array( 'public' => true ) ), array( 'attachment' ) ) );
+		$types = array_values( array_diff( get_post_types( array( 'public' => true ) ), array( 'attachment' ) ) );
+		/**
+		 * Filters the post types the MCP server serves.
+		 *
+		 * @param string[] $types The names of the public post types, without attachments.
+		 */
+		$filtered = apply_filters( 'aiconnect_mcp_post_types', $types );
+		return is_array( $filtered ) ? array_values( array_map( 'strval', $filtered ) ) : $types;
+	}
+
+	/**
+	 * The seconds the sender of this request waits before it may call again, or 0 while it is within the
+	 * limit. The count is kept per address in a transient for one fixed window. Behind a proxy or a CDN the
+	 * address is the proxy's, so a site there gives the visitor's address with aiconnect_mcp_rate_limit_key.
+	 */
+	private static function retry_after(): int {
+		/**
+		 * Filters how many requests one sender may make to the MCP server in a minute. 0 turns the limit off.
+		 *
+		 * @param int $limit The requests allowed in a window.
+		 */
+		$limit = (int) apply_filters( 'aiconnect_mcp_rate_limit', self::RATE_LIMIT );
+		if ( $limit < 1 ) {
+			return 0;
+		}
+		$address = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
+		/**
+		 * Filters the key a sender's requests are counted under. The address by default.
+		 *
+		 * @param string $key The sender's address.
+		 */
+		$key   = (string) apply_filters( 'aiconnect_mcp_rate_limit_key', $address );
+		$name  = 'aiconnect_rl_' . md5( $key );
+		$now   = time();
+		$state = get_transient( $name );
+		if ( ! is_array( $state ) || ! isset( $state['count'], $state['start'] ) || $now - (int) $state['start'] >= self::RATE_WINDOW ) {
+			$state = array(
+				'count' => 0,
+				'start' => $now,
+			);
+		}
+		$left = self::RATE_WINDOW - ( $now - (int) $state['start'] );
+		if ( (int) $state['count'] >= $limit ) {
+			return max( 1, $left );
+		}
+		++$state['count'];
+		set_transient( $name, $state, max( 1, $left ) );
+		return 0;
 	}
 
 	private static function summary( WP_Post $post ): array {
