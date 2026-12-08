@@ -65,3 +65,13 @@ test('a line longer than the limit stops the stream', async () => {
 test('data that is not JSON stops the stream', async () => {
   await assert.rejects(eventsOf('data: not json\n\n'), SyntaxError);
 });
+
+test('a stream longer than the limit stops, though each of its events is short', async () => {
+  const event = `data: {"a":"${'x'.repeat(1_000_000)}"}\n\n`;
+  await assert.rejects(eventsOf(...Array.from({ length: 68 }, () => event)), /more than a stream may carry/);
+});
+
+test('an event of many data lines longer than the limit stops the stream', async () => {
+  const line = `data: ${'x'.repeat(100_000)}\n`;
+  await assert.rejects(eventsOf(...Array.from({ length: 11 }, () => line)), /longer than a stream may carry/);
+});
